@@ -445,7 +445,11 @@ namespace WeatherShowApplet {
                     // avoid a null string - this will happen on a redirect attempt
                     return "no data";
                 }
-                string output = (string)retbytes.get_data();
+                // GLib.Bytes data is not nul-terminated, so copy by length
+                unowned uint8[] raw = retbytes.get_data();
+                var builder = new StringBuilder();
+                builder.append_len((string) raw, raw.length);
+                string output = builder.str;
                 update_log(wtype, output);
                 // check valid input
                 string forecast_ok = "cod\":\"200";
@@ -482,15 +486,21 @@ namespace WeatherShowApplet {
 #endif
         }
 
-        private Json.Parser load_data (string data) {
+        private Json.Object? load_data (string data) {
+            /* returns the root object, or null if data is not usable */
             var parser = new Json.Parser ();
             try {
                 parser.load_from_data(data);
             }
             catch (Error e) {
                 print("Error loading data\n");
+                return null;
             }
-            return parser;
+            unowned Json.Node? root = parser.get_root ();
+            if (root == null || root.get_node_type () != Json.NodeType.OBJECT) {
+                return null;
+            }
+            return root.get_object ();
         }
 
         private string check_stringvalue(Json.Object obj, string val) {
@@ -530,9 +540,11 @@ namespace WeatherShowApplet {
             * textfile in /temp from get_weather, called by the loop in
             * Applet().
             */
-            var parser = load_data(data);
-
-            var root_object = parser.get_root ().get_object ();
+            var root_object = load_data(data);
+            if (root_object == null) {
+                lasttime_failed = true;
+                return "";
+            }
             HashMap<string, Json.Object> map = get_categories(
                 root_object
             );
@@ -714,10 +726,11 @@ namespace WeatherShowApplet {
         private HashMap getspan(string data) {
             // get the forecast
             var map = new HashMap<int, string> ();
-            //  var parser = new Json.Parser ();
-            //  parser.load_from_data (data);
-            var parser = load_data(data);
-            var root_object = parser.get_root ().get_object ();
+            var root_object = load_data(data);
+            if (root_object == null) {
+                lasttime_failed = true;
+                return map;
+            }
             /* we need to parse each datasection from <list> */
             Json.Array newroot = root_object.get_array_member("list");
             /* get nodes */
@@ -765,8 +778,8 @@ namespace WeatherShowApplet {
             string data = fetch_fromsite("forecast", citycode);
             var map = new HashMap<int, string> ();
             if (data != "no data") {
-                map = getspan(data);
                 lasttime_failed = false;
+                map = getspan(data);
             }
             else {
                 lasttime_failed = true;
