@@ -243,6 +243,9 @@ namespace WeatherShowApplet {
         * show is set.
         */
 
+        /* any failure below sets this again */
+        lasttime_failed = false;
+
         // get forecast; conditional
         if (show_forecast == true) {
             // fetch forecast
@@ -251,12 +254,15 @@ namespace WeatherShowApplet {
             ArrayList<int> sorted_keys = WeatherShowFunctions.sort_timespan(
                 result_forecast
             );
-            // reset stack index
-            fc_stackindex = 0;
             // here we go, recreate the subgrids
             int n_fc = 0;
             int curr_index = 0;
             Idle.add ( () => {
+                // keep the previous forecast if this fetch failed
+                if (sorted_keys.size == 0 && popoverstack != null) {
+                    return false;
+                }
+                fc_stackindex = 0;
                 // destroy existing forecast pages
                 foreach (Grid gr in popover_subgrids) {
                     gr.destroy();
@@ -350,7 +356,7 @@ namespace WeatherShowApplet {
         if (show_ondesktop == true || dynamic_icon == true) {
             string result_current = weather_obj.get_current();
             // write to file only for desktop show
-            if (show_ondesktop == true) {
+            if (show_ondesktop == true && result_current != "") {
                 string tmpdir = Environment.get_variable("XDG_RUNTIME_DIR") ?? Environment.get_variable("HOME");
                 string src = GLib.Path.build_path(GLib.Path.DIR_SEPARATOR_S, tmpdir, ".weatherdata");
                 WeatherShowFunctions.write_tofile(src, result_current);
@@ -428,13 +434,14 @@ namespace WeatherShowApplet {
 
         private string fetch_fromsite (string wtype, string city) {
             /* fetch data from OWM */
-            string website = "http://api.openweathermap.org/data/2.5/";
+            string website = "https://api.openweathermap.org/data/2.5/";
             string langstring = "&".concat("lang=", lang);
             string url = website.concat(
                 wtype, "?id=", city, "&APPID=", key, "&", langstring
             );
             /* cup of libsoup */
             var session = new Soup.Session ();
+            session.timeout = 30;
             var message = new Soup.Message ("GET", url);
 #if HAVE_SOUP_3
             /* Ignore redirects (i.e. to a public network's login page) */
@@ -451,18 +458,10 @@ namespace WeatherShowApplet {
                 builder.append_len((string) raw, raw.length);
                 string output = builder.str;
                 update_log(wtype, output);
-                // check valid input
-                string forecast_ok = "cod\":\"200";
-                string weather_ok = "cod\":200";
-
-                if (
-                    output.contains(forecast_ok) || output.contains(weather_ok)
-                ) {
-                    return output;
-                }
-                else {
+                if (message.status_code != 200) {
                     return "no data";
                 }
+                return output;
             }
             catch (Error e) {
                 return "no data";
@@ -471,18 +470,10 @@ namespace WeatherShowApplet {
             session.send_message (message);
             string output = (string) message.response_body.flatten().data;
             update_log(wtype, output);
-            // check valid input
-            string forecast_ok = "cod\":\"200";
-            string weather_ok = "cod\":200";
-
-            if (
-                output.contains(forecast_ok) || output.contains(weather_ok)
-            ) {
-                return output;
-            }
-            else {
+            if (message.status_code != 200) {
                 return "no data";
             }
+            return output;
 #endif
         }
 
@@ -503,32 +494,55 @@ namespace WeatherShowApplet {
             return root.get_object ();
         }
 
+        private unowned Json.Node? get_node (
+            Json.Object obj, string name, Json.NodeType type
+        ) {
+            /* the member, only if it exists and has the expected type */
+            unowned Json.Node? node = obj.get_member(name);
+            if (node == null || node.get_node_type() != type) {
+                return null;
+            }
+            return node;
+        }
+
         private string check_stringvalue(Json.Object obj, string val) {
-            /* check if the value exists, create the string- output if so */
-            if (obj.has_member(val)) {
-                return obj.get_string_member(val);
+            unowned Json.Node? node = get_node(obj, val, Json.NodeType.VALUE);
+            if (node != null && node.get_value_type() == typeof(string)) {
+                return node.get_string();
             }
             return "";
         }
 
         private float check_numvalue(Json.Object obj, string val) {
-            /* check if the value exists, create the num- output if so */
-            if (obj.has_member(val)) {
-                float info = (float) obj.get_double_member(val);
-                return info;
+            /* 1000 == missing or not a number */
+            unowned Json.Node? node = get_node(obj, val, Json.NodeType.VALUE);
+            if (node != null && (node.get_value_type() == typeof(int64)
+                    || node.get_value_type() == typeof(double))) {
+                return (float) node.get_double();
             }
             return 1000;
         }
 
-        private HashMap get_categories(Json.Object rootobj) {
+        private HashMap<string, Json.Object>? get_categories(Json.Object rootobj) {
+            /* null if any section is missing or malformed */
             var map = new HashMap<string, Json.Object> ();
-            /* get cons. weatherdata, wind data and general data */
-            map["weather"] = rootobj.get_array_member(
-                "weather"
-            ).get_object_element(0);
-            map["wind"] = rootobj.get_object_member ("wind");
-            map["main"] = rootobj.get_object_member ("main");
-            map["sys"] = rootobj.get_object_member ("sys");
+            unowned Json.Node? list = get_node(rootobj, "weather", Json.NodeType.ARRAY);
+            if (list == null || list.get_array().get_length() == 0) {
+                return null;
+            }
+            unowned Json.Node first = list.get_array().get_element(0);
+            if (first.get_node_type() != Json.NodeType.OBJECT) {
+                return null;
+            }
+            map["weather"] = first.get_object();
+            string[] sections = {"wind", "main", "sys"};
+            foreach (string name in sections) {
+                unowned Json.Node? node = get_node(rootobj, name, Json.NodeType.OBJECT);
+                if (node == null) {
+                    return null;
+                }
+                map[name] = node.get_object();
+            }
             return map;
         }
 
@@ -545,9 +559,11 @@ namespace WeatherShowApplet {
                 lasttime_failed = true;
                 return "";
             }
-            HashMap<string, Json.Object> map = get_categories(
-                root_object
-            );
+            var map = get_categories(root_object);
+            if (map == null) {
+                lasttime_failed = true;
+                return "";
+            }
             /* get icon id */
             string id = check_numvalue(map["weather"], "id").to_string();
             string daynight = check_stringvalue(map["weather"], "icon").to_string();
@@ -613,7 +629,6 @@ namespace WeatherShowApplet {
             */
             string data = fetch_fromsite("weather", citycode);
             if (data != "no data") {
-                lasttime_failed = false;
                 return getsnapshot(data);
             }
             else {
@@ -698,7 +713,7 @@ namespace WeatherShowApplet {
             /* get wind direction */
             float wdirection = check_numvalue(categories["wind"], "deg");
             string wdirectiondisplay;
-            if (wdirection != 1000) {
+            if (wdirection >= 0 && wdirection <= 360) {
                 int iconindex = (int) Math.round(wdirection/45);
                 wdirectiondisplay = directions[iconindex];
             }
@@ -732,13 +747,22 @@ namespace WeatherShowApplet {
                 return map;
             }
             /* we need to parse each datasection from <list> */
-            Json.Array newroot = root_object.get_array_member("list");
-            /* get nodes */
-            var nodes = newroot.get_elements();
+            unowned Json.Node? list = get_node(root_object, "list", Json.NodeType.ARRAY);
+            if (list == null) {
+                lasttime_failed = true;
+                return map;
+            }
+            var nodes = list.get_array().get_elements();
             int n_snapshots = 0;
             foreach (Json.Node n in nodes) {
+                if (n.get_node_type() != Json.NodeType.OBJECT) {
+                    continue;
+                }
                 var obj = n.get_object();
-                HashMap<string, Json.Object> categories = get_categories(obj);
+                var categories = get_categories(obj);
+                if (categories == null || get_node(obj, "dt", Json.NodeType.VALUE) == null) {
+                    continue;
+                }
                 /* get icon id */
                 string id = check_numvalue(
                     categories["weather"], "id"
@@ -778,7 +802,6 @@ namespace WeatherShowApplet {
             string data = fetch_fromsite("forecast", citycode);
             var map = new HashMap<int, string> ();
             if (data != "no data") {
-                lasttime_failed = false;
                 map = getspan(data);
             }
             else {
@@ -1550,7 +1573,8 @@ namespace WeatherShowApplet {
                 var currtime2 = new DateTime.now_utc();
                 var diff = currtime2.difference(currtime1);
                 // refresh if last update was more than 10 minutes ago
-                if (diff > 600000000 || lasttime_failed == true) {
+                // after a failure retry each minute, not every 15 s
+                if (diff > 600000000 || (lasttime_failed && diff > 60000000)) {
                     update_weathershow();
                     currtime1 = currtime2;
                 }
