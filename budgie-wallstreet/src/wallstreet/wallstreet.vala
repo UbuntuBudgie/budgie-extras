@@ -441,31 +441,29 @@ namespace WallStreet {
         if (body == null) {
             return null;
         }
-        try {
-            var parser = new Json.Parser();
-            parser.load_from_data(body);
-            Json.Object root = parser.get_root().get_object();
-            if (!root.has_member("image")) {
-                // no featured image today for this wiki/date
-                return null;
-            }
-            Json.Object potd_image = root.get_object_member("image");
-            if (!potd_image.has_member("image")) {
-                return null;
-            }
-            string imgurl = potd_image.get_object_member(
-                "image"
-            ).get_string_member("source");
-            string destpath = GLib.Path.build_filename(
-                potddir, "wikipedia-" + today + get_extension_from_url(imgurl)
-            );
-            return download_to_file(imgurl, destpath) ? destpath : null;
-        } catch (Error e) {
-            warning(
-                "Could not parse Wikipedia picture of the day: %s\n", e.message
-            );
+        Json.Object? root = parse_object(body);
+        if (root == null) {
             return null;
         }
+        // no featured image today for this wiki/date is normal
+        unowned Json.Node? potd = get_node(root, "image", Json.NodeType.OBJECT);
+        if (potd == null) {
+            return null;
+        }
+        unowned Json.Node? full = get_node(
+            potd.get_object(), "image", Json.NodeType.OBJECT
+        );
+        if (full == null) {
+            return null;
+        }
+        string? imgurl = get_text(full.get_object(), "source");
+        if (imgurl == null || !imgurl.has_prefix("https://")) {
+            return null;
+        }
+        string destpath = GLib.Path.build_filename(
+            potddir, "wikipedia-" + today + get_extension_from_url(imgurl)
+        );
+        return download_to_file(imgurl, destpath) ? destpath : null;
     }
 
     private string? fetch_bing_potd (string potddir, string today) {
@@ -475,25 +473,68 @@ namespace WallStreet {
         if (body == null) {
             return null;
         }
-        try {
-            var parser = new Json.Parser();
-            parser.load_from_data(body);
-            Json.Object root = parser.get_root().get_object();
-            Json.Array images = root.get_array_member("images");
-            if (images.get_length() == 0) {
-                return null;
-            }
-            Json.Object first = images.get_element(0).get_object();
-            string imgurl = "https://www.bing.com" +
-                first.get_string_member("url");
-            string destpath = GLib.Path.build_filename(
-                potddir, "bing-" + today + get_extension_from_url(imgurl)
-            );
-            return download_to_file(imgurl, destpath) ? destpath : null;
-        } catch (Error e) {
-            warning("Could not parse Bing picture of the day: %s\n", e.message);
+        Json.Object? root = parse_object(body);
+        if (root == null) {
             return null;
         }
+        unowned Json.Node? images = get_node(root, "images", Json.NodeType.ARRAY);
+        if (images == null || images.get_array().get_length() == 0) {
+            return null;
+        }
+        unowned Json.Node first = images.get_array().get_element(0);
+        if (first.get_node_type() != Json.NodeType.OBJECT) {
+            return null;
+        }
+        string? imgpath = get_text(first.get_object(), "url");
+        if (imgpath == null || !imgpath.has_prefix("/")) {
+            return null;
+        }
+        string imgurl = "https://www.bing.com" + imgpath;
+        string destpath = GLib.Path.build_filename(
+            potddir, "bing-" + today + get_extension_from_url(imgurl)
+        );
+        return download_to_file(imgurl, destpath) ? destpath : null;
+    }
+
+    private Json.Object? parse_object (string body) {
+        // the root object, or null if the body is not usable
+        var parser = new Json.Parser();
+        try {
+            parser.load_from_data(body);
+        } catch (Error e) {
+            warning("Could not parse picture of the day: %s\n", e.message);
+            return null;
+        }
+        unowned Json.Node? root = parser.get_root();
+        if (root == null || root.get_node_type() != Json.NodeType.OBJECT) {
+            return null;
+        }
+        return root.get_object();
+    }
+
+    private unowned Json.Node? get_node (
+        Json.Object obj, string name, Json.NodeType type
+    ) {
+        // the member, only if it exists and has the expected type
+        unowned Json.Node? node = obj.get_member(name);
+        if (node == null || node.get_node_type() != type) {
+            return null;
+        }
+        return node;
+    }
+
+    private string? get_text (Json.Object obj, string name) {
+        unowned Json.Node? node = get_node(obj, name, Json.NodeType.VALUE);
+        if (node == null || node.get_value_type() != typeof(string)) {
+            return null;
+        }
+        return node.get_string();
+    }
+
+    private bool is_image (Soup.Message message) {
+        // don't save an error or login page as a wallpaper
+        string? type = message.response_headers.get_content_type(null);
+        return type != null && type.has_prefix("image/");
     }
 
     private string get_extension_from_url (string url) {
@@ -512,6 +553,7 @@ namespace WallStreet {
 
     private string? http_get_text (string url) {
         var session = new Soup.Session();
+        session.timeout = 30;
         var message = new Soup.Message("GET", url);
         message.request_headers.append("User-Agent", POTD_USER_AGENT);
 #if HAVE_SOUP_3
@@ -521,7 +563,11 @@ namespace WallStreet {
             if (retbytes.length == 0 || message.status_code != 200) {
                 return null;
             }
-            return (string) retbytes.get_data();
+            // GLib.Bytes data is not nul-terminated, so copy by length
+            unowned uint8[] raw = retbytes.get_data();
+            var builder = new StringBuilder();
+            builder.append_len((string) raw, raw.length);
+            return builder.str;
         } catch (Error e) {
             return null;
         }
@@ -536,13 +582,15 @@ namespace WallStreet {
 
     private bool download_to_file (string url, string destpath) {
         var session = new Soup.Session();
+        session.timeout = 30;
         var message = new Soup.Message("GET", url);
         message.request_headers.append("User-Agent", POTD_USER_AGENT);
 #if HAVE_SOUP_3
         message.add_flags(Soup.MessageFlags.NO_REDIRECT);
         try {
             var retbytes = session.send_and_read(message);
-            if (retbytes.length == 0 || message.status_code != 200) {
+            if (retbytes.length == 0 || message.status_code != 200
+                    || !is_image(message)) {
                 return false;
             }
             return GLib.FileUtils.set_data(destpath, retbytes.get_data());
@@ -552,7 +600,7 @@ namespace WallStreet {
         }
 #else
         session.send_message(message);
-        if (message.status_code != 200) {
+        if (message.status_code != 200 || !is_image(message)) {
             return false;
         }
         try {
